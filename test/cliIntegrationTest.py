@@ -106,6 +106,17 @@ class CliIntegrationTest(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         self.assertEqual(self.requests, [])
 
+    def test_missing_argument_points_to_help(self):
+        result = self.run_cli("media", "--id", "--fields", "id")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(
+            result.stderr,
+            "Missing value for option --id\nTry 'anilist --help' for examples.\n",
+        )
+        self.assertEqual(self.requests, [])
+
     def test_invalid_json_is_local_error(self):
         result = self.run_cli("media", "--id", "json:broken", "--selection-set", "id")
 

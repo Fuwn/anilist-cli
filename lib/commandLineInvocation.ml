@@ -11,68 +11,40 @@ type parserState = {
 }
 
 let usageText =
-  String.concat "\n"
-    [
-      "Usage:";
-      "  anilist <field> [field-arguments...] [<child-field> \
-       [child-arguments...]]... --selection-set <selection[,selection...]>";
-      "  anilist schema";
-      "  anilist schema --type <Type>";
-      "  anilist schema --directive <Directive>";
-      "  anilist ... --header 'Authorization: Bearer <token>'";
-      "  anilist <operation> [--operation-name <name>] [--variable-definition \
-       '$name: Type'] [--selection-set <selection[,selection...]>] [--field \
-       <path> ...]";
-      "  anilist --operation <query|mutation|subscription[:name]> [...] \
-       [--operation <query|mutation|subscription[:name]> ...]";
-      "  anilist ... --inline-fragment <Type|./Type|/Type> [--directive \
-       <directive>] [--selection-set ...]";
-      "  anilist ... --fragment-spread <name|./name|/name> [--directive \
-       <directive>]";
-      "  anilist ... --fragment <name:Type> [--directive <directive>] \
-       [--selection-set ...] [--field ...]";
-      "  Operations: query, mutation, subscription";
-      "  Canonical GraphQL term: --selection-set";
-      "  Compatibility alias: --fields";
-      "  Canonical GraphQL term: --fragment-spread";
-      "  Compatibility alias: --spread";
-      "  Prefix a value with string: to force a GraphQL string literal.";
-      "  Prefix a value with enum: to force a GraphQL enum literal.";
-      "  Prefix a value with var: to force a GraphQL variable reference.";
-      "  Prefix a value with json: to force a JSON/GraphQL literal.";
-      "  Use --header 'Name: Value' to send an HTTP header. Repeat it for \
-       multiple headers.";
-      "  Use --variable name=value to send GraphQL variable values.";
-      "  Use --execute-operation-name <name> when the document contains \
-       multiple operations.";
-      "  Use --field ./path for a field relative to the current selection \
-       branch.";
-      "  Use --field /path for a field rooted at the current selection set.";
-      "  Use --inline-fragment ./Type to nest under the current selection \
-       branch.";
-      "  Use --fragment-spread ./name to add a spread under the current \
-       selection branch.";
-      "  Use alias:field in --field paths or --selection-set paths for field \
-       aliases.";
-      "  Use ...fragmentName inside --selection-set for fragment spreads.";
-      "  Use ...on:Type.path inside --selection-set for shorthand inline \
-       fragments.";
-      "  Use --directive with @directive or directive syntax.";
-      "  Use --fragment-definition with a raw GraphQL fragment definition.";
-      "";
-      "Examples:";
-      "  anilist user --name fuwn --selection-set id,name";
-      "  anilist query media --id 1 --selection-set id user --name fuwn \
-       --selection-set id";
-      "  anilist --operation query:Viewer viewer --selection-set id \
-       --operation query:UserLookup user --name fuwn --selection-set id \
-       --execute-operation-name UserLookup";
-      "  anilist query --field media --id 1 --fragment-spread mediaCore \
-       --directive include(if: $withCore)";
-    ]
+  {|Usage: anilist FIELD [--argument VALUE] [CHILD ...] --fields PATHS
 
-let withUsageText message = message ^ "\n\n" ^ usageText
-let raiseUsageError message = invalid_arg (withUsageText message)
+  anilist media --id 1 --fields title.romaji,episodes
+  anilist page --per-page 5 media --search bebop --fields id,title.romaji
+  anilist schema --type Media
+
+Fields
+  --fields id,title.romaji    Commas select siblings, dots select children.
+  --field path                Start from the first field in a short query.
+  --field ./path              Start beneath the current field.
+  --field /path               Start at the operation or fragment root.
+  --alias NAME                Rename the field, or write alias:field.
+  --header 'Name: Value'      Send an HTTP header. Repeat as needed.
+
+Values
+  --type enum:ANIME           Prefix values with enum:, string:, json:, or var:.
+  --name=--literal            Use = for a value starting with --.
+
+Operations and fragments
+  --operation query:NAME      Start a query, mutation, or subscription.
+  --operation-name NAME       Name the current operation.
+  --execute-operation-name N  Choose one of several named operations.
+  --variable-definition '$id: Int!' --variable id=1
+  --fragment NAME:TYPE        Define a fragment with field options.
+  --spread NAME               Include a fragment, or use --fields ...NAME.
+  --inline-fragment TYPE      Use a type condition, or ...on:TYPE.path.
+  --directive TEXT            Apply a directive, with or without @.
+  --fragment-definition TEXT  Include a GraphQL fragment verbatim.
+
+Aliases: --selection-set for --fields, --fragment-spread for --spread.
+Run anilist schema --help to explore types and directives.|}
+
+let raiseUsageError message =
+  invalid_arg (message ^ "\nTry 'anilist --help' for examples.")
 
 let isLongOption token =
   String.length token > 2 && String.starts_with ~prefix:"--" token

@@ -11,29 +11,18 @@ let operationNameQueryTextAndVariables = function
   | Directive _ ->
       ("IntrospectionDirectiveQuery", SchemaQueries.directiveQueryText, None)
 
-type parsedArguments = {
-  typeName : string option;
-  directiveName : string option;
-}
-
 let usageText =
-  String.concat "\n"
-    [
-      "Usage:";
-      "  anilist schema";
-      "  anilist schema --type <Type>";
-      "  anilist schema --directive <Directive>";
-      "  anilist ... --header 'Authorization: Bearer <token>'";
-      "";
-      "Examples:";
-      "  anilist schema";
-      "  anilist schema --type Media";
-      "  anilist schema --directive include";
-    ]
+  {|Usage: anilist schema [--type TYPE | --directive NAME]
+
+  anilist schema
+  anilist schema --type Media
+  anilist schema --directive include|}
+
+let usageError message =
+  Error (message ^ "\nTry 'anilist schema --help' for examples.")
 
 let missingValueError optionName =
-  Error
-    (Printf.sprintf "Schema --%s requires a value.\n\n%s" optionName usageText)
+  usageError ("Schema --" ^ optionName ^ " requires a value.")
 
 let setOption optionName value current =
   if String.starts_with ~prefix:"--" value then missingValueError optionName
@@ -47,57 +36,42 @@ let setOption optionName value current =
 
 let ( let* ) = Result.bind
 
-let parseArguments arguments =
-  let rec loop accumulated = function
-    | [] -> Ok accumulated
-    | "--type" :: [] -> missingValueError "type"
-    | "--directive" :: [] -> missingValueError "directive"
-    | "--type" :: value :: rest ->
-        let* typeName = setOption "type" value accumulated.typeName in
-        loop { accumulated with typeName } rest
-    | "--directive" :: value :: rest ->
-        let* directiveName =
-          setOption "directive" value accumulated.directiveName
-        in
-        loop { accumulated with directiveName } rest
-    | argument :: rest -> (
-        match
-          ( StringPrefix.valueWithoutPrefix ~prefix:"--type=" argument,
-            StringPrefix.valueWithoutPrefix ~prefix:"--directive=" argument )
-        with
-        | Some value, _ -> loop accumulated ("--type" :: value :: rest)
-        | None, Some value -> loop accumulated ("--directive" :: value :: rest)
-        | None, None ->
-            Error
-              (Printf.sprintf "Invalid schema argument: %s\n\n%s" argument
-                 usageText))
-  in
-  loop { typeName = None; directiveName = None } arguments
+let rec parseArguments typeName directiveName = function
+  | [] -> (
+      match (typeName, directiveName) with
+      | None, None -> Ok (`Command FullSchema)
+      | Some _, Some _ ->
+          usageError "Schema command accepts only one of --type or --directive."
+      | Some "", None ->
+          usageError "Schema --type requires a non-empty type name."
+      | None, Some "" ->
+          usageError "Schema --directive requires a non-empty directive name."
+      | Some name, None -> Ok (`Command (Type name))
+      | None, Some name -> Ok (`Command (Directive name)))
+  | [ "--type" ] -> missingValueError "type"
+  | [ "--directive" ] -> missingValueError "directive"
+  | "--type" :: value :: rest ->
+      let* typeName = setOption "type" value typeName in
 
-let commandOfParsedArguments = function
-  | { typeName = Some _; directiveName = Some _ } ->
-      Error
-        (Printf.sprintf
-           "Schema command accepts only one of --type or --directive.\n\n%s"
-           usageText)
-  | { typeName = Some ""; directiveName = None } ->
-      Error
-        (Printf.sprintf "Schema --type requires a non-empty type name.\n\n%s"
-           usageText)
-  | { typeName = Some name; directiveName = None } -> Ok (`Command (Type name))
-  | { typeName = None; directiveName = Some "" } ->
-      Error
-        (Printf.sprintf
-           "Schema --directive requires a non-empty directive name.\n\n%s"
-           usageText)
-  | { typeName = None; directiveName = Some name } ->
-      Ok (`Command (Directive name))
-  | { typeName = None; directiveName = None } -> Ok (`Command FullSchema)
+      parseArguments typeName directiveName rest
+  | "--directive" :: value :: rest ->
+      let* directiveName = setOption "directive" value directiveName in
+
+      parseArguments typeName directiveName rest
+  | argument :: rest -> (
+      match
+        ( StringPrefix.valueWithoutPrefix ~prefix:"--type=" argument,
+          StringPrefix.valueWithoutPrefix ~prefix:"--directive=" argument )
+      with
+      | Some value, _ ->
+          parseArguments typeName directiveName ("--type" :: value :: rest)
+      | None, Some value ->
+          parseArguments typeName directiveName ("--directive" :: value :: rest)
+      | None, None -> usageError ("Invalid schema argument: " ^ argument))
 
 let ofArguments = function
   | [ "schema"; ("--help" | "help") ] -> Ok `Help
-  | "schema" :: schemaArguments ->
-      Result.bind (parseArguments schemaArguments) commandOfParsedArguments
+  | "schema" :: arguments -> parseArguments None None arguments
   | _ -> Ok `NotSchemaCommand
 
 let filterDirectiveResponse ~directiveName responseBody =
