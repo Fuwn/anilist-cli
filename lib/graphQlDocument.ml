@@ -1,48 +1,50 @@
 type operationType = Query | Mutation | Subscription
 
-type selection =
+type selectionKind =
   | Field of {
       alias : string option;
       name : string;
       arguments : (string * CliArgument.value) list;
-      directives : string list;
-      selectionSet : selection list;
     }
-  | FragmentSpread of { name : string; directives : string list }
-  | InlineFragment of {
-      typeCondition : string;
-      directives : string list;
-      selectionSet : selection list;
-    }
+  | FragmentSpread of string
+  | InlineFragment of string
+
+type selection = { kind : selectionKind; directives : string list }
+type selectionPath = selection list
+
+type branch = {
+  parentPath : selectionPath;
+  leafSelectionPaths : selectionPath list;
+}
+
+type body = { directiveTexts : string list; branches : branch list }
 
 type operation = {
   operationType : operationType;
-  name : string option;
+  operationName : string option;
   variableDefinitions : string list;
-  directives : string list;
-  selectionSet : selection list;
+  variableAssignments : (string * Yojson.Safe.t) list;
 }
 
-type fragmentDefinition =
+type fragment =
   | FragmentText of string
-  | StructuredFragment of {
-      name : string;
-      typeCondition : string;
-      directives : string list;
-      selectionSet : selection list;
-    }
+  | StructuredFragment of string * string * body
 
 type t = {
-  operations : operation list;
-  fragmentDefinitions : fragmentDefinition list;
+  operations : (operation * body) list;
+  selectedOperationName : string option;
+  fragments : fragment list;
 }
 
-let normalizedDirectiveText text =
-  let trimmed = String.trim text in
+let selectedVariables document =
+  let selected (operation, _) =
+    document.selectedOperationName = None
+    || operation.operationName = document.selectedOperationName
+  in
 
-  if trimmed = "" then invalid_arg "Directive text cannot be empty"
-  else if trimmed.[0] = '@' then trimmed
-  else "@" ^ trimmed
+  match List.find_opt selected document.operations with
+  | None | Some ({ variableAssignments = []; _ }, _) -> None
+  | Some (operation, _) -> Some (`Assoc operation.variableAssignments)
 
 let renderDirectives directives =
   directives |> List.map (fun directive -> " " ^ directive) |> String.concat ""
@@ -52,73 +54,93 @@ let renderArguments = function
   | arguments ->
       arguments
       |> List.map (fun (name, value) ->
-          Printf.sprintf "%s: %s" name (CliArgument.graphQlLiteralOfValue value))
+          Printf.sprintf "%s: %s"
+            (GraphQlName.lowerCamelCaseOfCliToken name)
+            (CliArgument.graphQlLiteralOfValue value))
       |> String.concat ", " |> Printf.sprintf "(%s)"
 
-let rec renderSelection ~indentationLevel selection =
-  let indentation = String.make (indentationLevel * 2) ' ' in
-  let header, selectionSet =
-    match selection with
-    | Field { alias; name; arguments; directives; selectionSet } ->
-        let renderedAlias =
+let renderSelection ~atRoot selection =
+  let text =
+    match selection.kind with
+    | Field { alias; name; arguments } ->
+        let prefix =
           match alias with Some alias -> alias ^ ": " | None -> ""
         in
+        let fieldName =
+          if atRoot then GraphQlName.upperCamelCaseOfCliToken name
+          else GraphQlName.lowerCamelCaseOfCliToken name
+        in
 
-        ( renderedAlias ^ name ^ renderArguments arguments
-          ^ renderDirectives directives,
-          selectionSet )
-    | FragmentSpread { name; directives } ->
-        ("..." ^ name ^ renderDirectives directives, [])
-    | InlineFragment { typeCondition; directives; selectionSet } ->
-        ("... on " ^ typeCondition ^ renderDirectives directives, selectionSet)
+        prefix ^ fieldName ^ renderArguments arguments
+    | FragmentSpread name -> "..." ^ name
+    | InlineFragment name ->
+        "... on " ^ GraphQlName.upperCamelCaseOfCliToken name
   in
 
-  match selectionSet with
-  | [] -> indentation ^ header
-  | _ ->
-      Printf.sprintf "%s%s {\n%s\n%s}" indentation header
-        (renderSelectionSet ~indentationLevel:(indentationLevel + 1)
-           selectionSet)
-        indentation
+  text ^ renderDirectives selection.directives
 
-and renderSelectionSet ~indentationLevel selectionSet =
-  selectionSet
-  |> List.map (renderSelection ~indentationLevel)
-  |> String.concat "\n"
+let renderBranch ~atRoot { parentPath; leafSelectionPaths } =
+  let rec renderPath ~atRoot indentation leaves = function
+    | [] -> invalid_arg "Selection path cannot be empty."
+    | selection :: rest -> (
+        let header = indentation ^ renderSelection ~atRoot selection in
+        let atRoot =
+          match selection.kind with
+          | InlineFragment _ -> atRoot
+          | Field _ | FragmentSpread _ -> false
+        in
+        let children = renderPath ~atRoot (indentation ^ "  ") in
 
-let renderDefinition header selectionSet =
-  Printf.sprintf "%s {\n%s\n}" header
-    (renderSelectionSet ~indentationLevel:1 selectionSet)
+        match (rest, leaves) with
+        | [], [] -> header
+        | _ ->
+            let contents =
+              match rest with
+              | [] -> String.concat "\n" (List.map (children []) leaves)
+              | _ -> children leaves rest
+            in
 
-let renderOperation
-    { operationType; name; variableDefinitions; directives; selectionSet } =
+            Printf.sprintf "%s {\n%s\n%s}" header contents indentation)
+  in
+
+  renderPath ~atRoot "  " leafSelectionPaths parentPath
+
+let renderDefinition ~atRoot header { directiveTexts; branches } =
+  let selections = List.map (renderBranch ~atRoot) branches in
+
+  Printf.sprintf "%s%s {\n%s\n}" header
+    (renderDirectives directiveTexts)
+    (String.concat "\n" selections)
+
+let renderOperation (operation, body) =
   let keyword =
-    match operationType with
+    match operation.operationType with
     | Query -> "query"
     | Mutation -> "mutation"
     | Subscription -> "subscription"
   in
-  let renderedName = match name with Some name -> " " ^ name | None -> "" in
-  let renderedVariableDefinitions =
-    match variableDefinitions with
+  let name =
+    match operation.operationName with Some name -> " " ^ name | None -> ""
+  in
+  let variables =
+    match operation.variableDefinitions with
     | [] -> ""
-    | _ -> Printf.sprintf "(%s)" (String.concat ", " variableDefinitions)
+    | definitions -> Printf.sprintf "(%s)" (String.concat ", " definitions)
   in
 
-  renderDefinition
-    (keyword ^ renderedName ^ renderedVariableDefinitions
-    ^ renderDirectives directives)
-    selectionSet
+  renderDefinition ~atRoot:true (keyword ^ name ^ variables) body
 
-let renderFragmentDefinition = function
+let renderFragment = function
   | FragmentText text -> text
-  | StructuredFragment { name; typeCondition; directives; selectionSet } ->
-      renderDefinition
-        (Printf.sprintf "fragment %s on %s%s" name typeCondition
-           (renderDirectives directives))
-        selectionSet
+  | StructuredFragment (name, typeCondition, body) ->
+      let header =
+        "fragment " ^ name ^ " on "
+        ^ GraphQlName.upperCamelCaseOfCliToken typeCondition
+      in
 
-let render { operations; fragmentDefinitions } =
-  List.map renderOperation operations
-  @ List.map renderFragmentDefinition fragmentDefinitions
+      renderDefinition ~atRoot:false header body
+
+let render document =
+  List.map renderOperation document.operations
+  @ List.map renderFragment document.fragments
   |> String.concat "\n\n"

@@ -31,12 +31,12 @@ let exitAfterRequest request =
             Lwt.return 1)))
 
 let executeInvocation ~headers invocation =
-  let query = GraphQlDocument.render (LoweringEngine.lower invocation) in
-  let variables = CommandLineInvocation.selectedVariables invocation in
+  let query = GraphQlDocument.render invocation in
+  let variables = GraphQlDocument.selectedVariables invocation in
 
   GraphQlTransport.executeQuery
-    ~operationName:invocation.CommandLineInvocation.selectedOperationName
-    ~variables ~headers ~query
+    ~operationName:invocation.GraphQlDocument.selectedOperationName ~variables
+    ~headers ~query
 
 let () =
   match

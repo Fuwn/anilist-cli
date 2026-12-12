@@ -1,14 +1,4 @@
-type value =
-  | Null
-  | Boolean of bool
-  | Integer of int
-  | Float of float
-  | Enum of string
-  | String of string
-  | Variable of string
-  | Json of Yojson.Safe.t
-
-let graphQlStringLiteral value = Yojson.Safe.to_string (`String value)
+type value = Json of Yojson.Safe.t | Enum of string | Variable of string
 
 let looksLikeFloat text =
   String.contains text '.' || String.contains text 'e'
@@ -25,7 +15,7 @@ let rec graphQlLiteralOfJson = function
   | `Int value -> string_of_int value
   | `Intlit value -> value
   | `Float value -> graphQlFloatLiteral value
-  | `String value -> graphQlStringLiteral value
+  | `String value -> Yojson.Safe.to_string (`String value)
   | `Assoc pairs ->
       pairs
       |> List.map (fun (name, value) ->
@@ -40,58 +30,42 @@ let rec graphQlLiteralOfJson = function
       Printf.sprintf "{ %s: %s }" name (graphQlLiteralOfJson value)
 
 let graphQlLiteralOfValue = function
-  | Null -> "null"
-  | Boolean value -> if value then "true" else "false"
-  | Integer value -> string_of_int value
-  | Float value -> graphQlFloatLiteral value
   | Enum value -> value
-  | String value -> graphQlStringLiteral value
   | Variable value ->
-      if String.length value > 0 && value.[0] = '$' then value else "$" ^ value
+      if String.starts_with ~prefix:"$" value then value else "$" ^ value
   | Json value -> graphQlLiteralOfJson value
 
-let jsonLiteralOfValue = function
-  | Null -> `Null
-  | Boolean value -> `Bool value
-  | Integer value -> `Int value
-  | Float value -> `Float value
-  | Enum value -> `String value
-  | String value -> `String value
-  | Variable _ ->
-      invalid_arg "GraphQL variables cannot contain variable references"
-  | Json value -> value
+let inferredJson text =
+  match String.lowercase_ascii text with
+  | "null" -> `Null
+  | "true" -> `Bool true
+  | "false" -> `Bool false
+  | _ when String.length text > 1 && (text.[0] = '{' || text.[0] = '[') -> (
+      try Yojson.Safe.from_string text
+      with Yojson.Json_error _ -> `String text)
+  | _ when looksLikeFloat text -> (
+      match float_of_string_opt text with
+      | Some value -> `Float value
+      | None -> `String text)
+  | _ -> (
+      match int_of_string_opt text with
+      | Some value -> `Int value
+      | None -> `String text)
 
-let forcedValueOfRawValue rawValue =
-  [
-    ("string:", fun text -> String text);
-    ("enum:", fun text -> Enum text);
-    ("var:", fun text -> Variable text);
-    ("json:", fun text -> Json (Yojson.Safe.from_string text));
-  ]
-  |> List.find_map (fun (prefix, valueOfText) ->
-      StringPrefix.valueWithoutPrefix ~prefix rawValue |> Option.map valueOfText)
+let valueOfRawValue text =
+  let prefixes =
+    [
+      ("string:", fun value -> Json (`String value));
+      ("enum:", fun value -> Enum value);
+      ("var:", fun value -> Variable value);
+      ("json:", fun value -> Json (Yojson.Safe.from_string value));
+    ]
+  in
+  let forced =
+    List.find_map
+      (fun (prefix, parse) ->
+        StringPrefix.valueWithoutPrefix ~prefix text |> Option.map parse)
+      prefixes
+  in
 
-let valueOfRawValue rawValue =
-  match forcedValueOfRawValue rawValue with
-  | Some value -> value
-  | None -> (
-      match String.lowercase_ascii rawValue with
-      | "null" -> Null
-      | "true" -> Boolean true
-      | "false" -> Boolean false
-      | _ -> (
-          match int_of_string_opt rawValue with
-          | Some value when not (looksLikeFloat rawValue) -> Integer value
-          | _ -> (
-              match float_of_string_opt rawValue with
-              | Some value when looksLikeFloat rawValue -> Float value
-              | _ ->
-                  let seemsJson =
-                    String.length rawValue > 1
-                    && match rawValue.[0] with '{' | '[' -> true | _ -> false
-                  in
-
-                  if seemsJson then
-                    try Json (Yojson.Safe.from_string rawValue)
-                    with Yojson.Json_error _ -> String rawValue
-                  else String rawValue)))
+  match forced with Some value -> value | None -> Json (inferredJson text)

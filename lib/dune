@@ -7,7 +7,6 @@
   graphQlDocument
   graphQlTransport
   graphQlName
-  loweringEngine
   requestOptions
   schemaCommand
   schemaQueries

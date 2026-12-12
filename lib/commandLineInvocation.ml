@@ -1,56 +1,13 @@
-type operationType = GraphQlDocument.operationType =
-  | Query
-  | Mutation
-  | Subscription
+open GraphQlDocument
 
-type selectionPath = GraphQlDocument.selection list
-
-type selectionBranch = {
-  parentPath : selectionPath;
-  leafSelectionPaths : selectionPath list;
-}
-
-type definitionBody = {
-  directiveTexts : string list;
-  rootSelectionPaths : selectionPath list;
-  selectionBranches : selectionBranch list;
-}
-
-type operationDefinition = {
-  operationType : operationType;
-  operationName : string option;
-  variableDefinitions : string list;
-  variableAssignments : (string * CliArgument.value) list;
-  operationBody : definitionBody;
-}
-
-type structuredFragment = {
-  fragmentName : string;
-  fragmentTypeCondition : string;
-  fragmentBody : definitionBody;
-}
-
-type fragmentDefinition =
-  | FragmentText of string
-  | StructuredFragment of structuredFragment
-
-type t = {
-  operationDefinitions : operationDefinition list;
-  selectedOperationName : string option;
-  fragmentDefinitions : fragmentDefinition list;
-}
-
-type currentDefinition =
-  | CurrentOperation of operationDefinition
-  | CurrentFragment of structuredFragment
+type header = Operation of operation | Fragment of string * string
 
 type parserState = {
-  finalizedOperationDefinitions : operationDefinition list;
-  currentDefinition : currentDefinition option;
-  currentDefaultSelectionPathPrefix : selectionPath;
-  currentBranch : selectionBranch option;
-  requestedOperationName : string option;
-  finalizedFragmentDefinitions : fragmentDefinition list;
+  document : GraphQlDocument.t;
+  header : header option;
+  body : body;
+  defaultPath : selectionPath;
+  currentBranch : branch option;
 }
 
 let usageText =
@@ -120,17 +77,16 @@ let raiseUsageError message = invalid_arg (withUsageText message)
 let isLongOption token =
   String.length token > 2 && String.starts_with ~prefix:"--" token
 
-let optionNameAndValueOfEqualsSyntax token =
-  match String.index_opt token '=' with
-  | Some equalsIndex ->
-      let optionName = String.sub token 2 (equalsIndex - 2) in
-      let optionValue =
-        String.sub token (equalsIndex + 1)
-          (String.length token - equalsIndex - 1)
+let splitOnce separator text =
+  match String.index_opt text separator with
+  | None -> None
+  | Some index ->
+      let before = String.sub text 0 index in
+      let after =
+        String.sub text (index + 1) (String.length text - index - 1)
       in
 
-      Some (optionName, optionValue)
-  | None -> None
+      Some (before, after)
 
 let splitAliasAndFieldName selectionText =
   match String.split_on_char ':' selectionText with
@@ -146,39 +102,32 @@ let operationTypeOfToken = function
   | "subscription" -> Some Subscription
   | _ -> None
 
-let optionPairOfToken token remainingTokens =
-  match optionNameAndValueOfEqualsSyntax token with
-  | Some optionPair -> (optionPair, remainingTokens)
-  | None -> (
-      match remainingTokens with
-      | optionValue :: tail
-        when not (String.starts_with ~prefix:"--" optionValue) ->
-          let optionName = String.sub token 2 (String.length token - 2) in
+let optionPairOfToken token remaining =
+  let option = String.sub token 2 (String.length token - 2) in
 
-          ((optionName, optionValue), tail)
-      | [] | _ :: _ ->
-          raiseUsageError (Printf.sprintf "Missing value for option %s" token))
+  match (splitOnce '=' option, remaining) with
+  | Some pair, _ -> (pair, remaining)
+  | None, value :: tail when not (String.starts_with ~prefix:"--" value) ->
+      ((option, value), tail)
+  | None, _ -> raiseUsageError ("Missing value for option " ^ token)
 
-let variableAssignmentOfText variableAssignmentText =
-  match String.index_opt variableAssignmentText '=' with
-  | Some equalsIndex when equalsIndex > 0 ->
-      let variableName =
-        String.sub variableAssignmentText 0 equalsIndex |> String.trim
-      in
-      let rawValue =
-        String.sub variableAssignmentText (equalsIndex + 1)
-          (String.length variableAssignmentText - equalsIndex - 1)
-      in
+let variableAssignmentOfText text =
+  match splitOnce '=' text with
+  | None | Some ("", _) ->
+      raiseUsageError "Variable assignments must use name=value syntax."
+  | Some (name, value) -> (
+      let name = String.trim name in
 
-      if variableName = "" then
-        raiseUsageError "Variable assignment requires a name."
-      else if String.contains variableName '-' then
-        raiseUsageError "Variable names must use GraphQL variable syntax."
-      else if String.starts_with ~prefix:"var:" rawValue then
-        raiseUsageError
-          "Variable assignments cannot contain variable references."
-      else (variableName, CliArgument.valueOfRawValue rawValue)
-  | _ -> raiseUsageError "Variable assignments must use name=value syntax."
+      if name = "" then raiseUsageError "Variable assignment requires a name.";
+      if String.contains name '-' then
+        raiseUsageError "Variable names must use GraphQL variable syntax.";
+
+      match CliArgument.valueOfRawValue value with
+      | CliArgument.Variable _ ->
+          raiseUsageError
+            "Variable assignments cannot contain variable references."
+      | CliArgument.Enum value -> (name, `String value)
+      | CliArgument.Json value -> (name, value))
 
 let fragmentNameAndTypeConditionOfText fragmentText =
   match String.split_on_char ':' fragmentText |> List.map String.trim with
@@ -203,6 +152,8 @@ let operationHeaderOfText operationText =
   | Some _, Some "" -> raiseUsageError "Operation names cannot be empty."
   | Some operationType, operationName -> (operationType, operationName)
 
+let selection kind = { kind; directives = [] }
+
 let fieldSelectionOfText selectionText =
   let aliasValue, fieldName = splitAliasAndFieldName selectionText in
   let trimmedFieldName = String.trim fieldName in
@@ -216,14 +167,7 @@ let fieldSelectionOfText selectionText =
       | _ -> None
     in
 
-    GraphQlDocument.Field
-      {
-        alias;
-        name = trimmedFieldName;
-        arguments = [];
-        directives = [];
-        selectionSet = [];
-      }
+    selection (Field { alias; name = trimmedFieldName; arguments = [] })
 
 let fieldPathOfText fieldPath =
   fieldPath |> String.split_on_char '.' |> List.map String.trim
@@ -241,21 +185,14 @@ let selectionPathOfText pathText =
       StringPrefix.valueWithoutPrefix ~prefix:"..." pathText )
   with
   | Some inlineFragmentPath, _ -> (
-      match String.split_on_char '.' inlineFragmentPath with
-      | typeCondition :: (_ :: _ as fieldPathParts)
-        when String.trim typeCondition <> "" ->
-          let fields = fieldPathOfText (String.concat "." fieldPathParts) in
+      match splitOnce '.' inlineFragmentPath with
+      | Some (typeCondition, fieldPath) when String.trim typeCondition <> "" ->
+          let fields = fieldPathOfText fieldPath in
 
           if fields = [] then
             invalid_arg "Inline fragments require a selection set.";
 
-          GraphQlDocument.InlineFragment
-            {
-              typeCondition = String.trim typeCondition;
-              directives = [];
-              selectionSet = [];
-            }
-          :: fields
+          selection (InlineFragment (String.trim typeCondition)) :: fields
       | _ ->
           invalid_arg
             "Inline fragments require a type condition and selection set")
@@ -264,7 +201,7 @@ let selectionPathOfText pathText =
 
       if name = "" then invalid_arg "Fragment spreads require a name.";
 
-      [ GraphQlDocument.FragmentSpread { name; directives = [] } ]
+      [ selection (FragmentSpread name) ]
   | None, None -> fieldPathOfText pathText
 
 let selectionPathsOfExpression selectionExpression =
@@ -287,76 +224,11 @@ let selectionPathsOfExpression selectionExpression =
 
       selectionPath)
 
-let pathEndsInFragmentSpread parentPath =
-  match List.rev parentPath with
-  | GraphQlDocument.FragmentSpread _ :: _ -> true
-  | (GraphQlDocument.Field _ | GraphQlDocument.InlineFragment _) :: _ | [] ->
-      false
-
-let ensureSelectionPathCanAcceptChildren parentPath =
-  if pathEndsInFragmentSpread parentPath then
-    raiseUsageError "Fragment spreads cannot contain child selections."
-  else parentPath
-
-let withMappedLastSelection branch mapSelection =
-  match List.rev branch.parentPath with
-  | [] -> invalid_arg "Empty selection branch"
-  | last :: rest ->
-      { branch with parentPath = List.rev (mapSelection last :: rest) }
-
-let withAddedBranchSelectionPaths branch selectionPaths =
-  if pathEndsInFragmentSpread branch.parentPath then
-    raiseUsageError "Fragment spreads cannot define a selection set."
-  else
-    {
-      branch with
-      leafSelectionPaths = branch.leafSelectionPaths @ selectionPaths;
-    }
-
-let withExtendedParentPath branch fieldPath =
-  let parentPath = ensureSelectionPathCanAcceptChildren branch.parentPath in
-
-  { branch with parentPath = parentPath @ nonemptyFieldPathOfText fieldPath }
-
-let withAddedBranchFieldArgumentPair branch fieldArgumentPair =
-  withMappedLastSelection branch (function
-    | GraphQlDocument.Field field ->
-        GraphQlDocument.Field
-          { field with arguments = field.arguments @ [ fieldArgumentPair ] }
-    | GraphQlDocument.InlineFragment _ | GraphQlDocument.FragmentSpread _ ->
-        raiseUsageError
-          "Field arguments require the current selection branch to end in a \
-           field.")
-
-let withUpdatedBranchFieldAlias branch fieldAlias =
-  withMappedLastSelection branch (function
-    | GraphQlDocument.Field field ->
-        GraphQlDocument.Field
-          {
-            field with
-            alias = Some (GraphQlName.lowerCamelCaseOfCliToken fieldAlias);
-          }
-    | GraphQlDocument.InlineFragment _ | GraphQlDocument.FragmentSpread _ ->
-        raiseUsageError
-          "--alias requires the current selection branch to end in a field.")
-
-let withAddedBranchDirective branch directiveText =
-  withMappedLastSelection branch (function
-    | GraphQlDocument.Field field ->
-        GraphQlDocument.Field
-          { field with directives = field.directives @ [ directiveText ] }
-    | GraphQlDocument.InlineFragment inlineFragment ->
-        GraphQlDocument.InlineFragment
-          {
-            inlineFragment with
-            directives = inlineFragment.directives @ [ directiveText ];
-          }
-    | GraphQlDocument.FragmentSpread fragmentSpread ->
-        GraphQlDocument.FragmentSpread
-          {
-            fragmentSpread with
-            directives = fragmentSpread.directives @ [ directiveText ];
-          })
+let ensureSelectionPathCanAcceptChildren
+    ?(message = "Fragment spreads cannot contain child selections.") path =
+  match List.rev path with
+  | { kind = FragmentSpread _; _ } :: _ -> raiseUsageError message
+  | { kind = Field _ | InlineFragment _; _ } :: _ | [] -> path
 
 let classifiedBranchPath pathText =
   match
@@ -381,8 +253,7 @@ let resolvedFieldPath parserState fieldPath =
       @ nonemptyFieldPathOfText bareFieldPath
   | `Absolute, bareFieldPath -> nonemptyFieldPathOfText bareFieldPath
   | `Default, bareFieldPath ->
-      parserState.currentDefaultSelectionPathPrefix
-      @ nonemptyFieldPathOfText bareFieldPath
+      parserState.defaultPath @ nonemptyFieldPathOfText bareFieldPath
 
 let resolvedFragmentPath ~requiredMessage ~emptyMessage selectionOfName
     parserState fragmentText =
@@ -402,436 +273,336 @@ let resolvedFragmentPath ~requiredMessage ~emptyMessage selectionOfName
   if name = "" then raiseUsageError emptyMessage
   else parentPath @ [ selectionOfName name ]
 
-let resolvedInlineFragmentPath =
-  resolvedFragmentPath
-    ~requiredMessage:
-      "Relative --inline-fragment paths require an existing selection branch."
-    ~emptyMessage:"Inline fragments require a type condition."
-    (fun typeCondition ->
-      GraphQlDocument.InlineFragment
-        { typeCondition; directives = []; selectionSet = [] })
+let emptyBody = { directiveTexts = []; branches = [] }
 
-let resolvedFragmentSpreadPath =
-  resolvedFragmentPath
-    ~requiredMessage:
-      "Relative --fragment-spread paths require an existing selection branch."
-    ~emptyMessage:"Fragment spreads require a fragment name." (fun name ->
-      GraphQlDocument.FragmentSpread { name; directives = [] })
+let initialState =
+  {
+    document = { operations = []; selectedOperationName = None; fragments = [] };
+    header = None;
+    body = emptyBody;
+    defaultPath = [];
+    currentBranch = None;
+  }
 
-let emptyDefinitionBody =
-  { directiveTexts = []; rootSelectionPaths = []; selectionBranches = [] }
-
-let withMappedCurrentBody parserState mapBody =
-  let currentDefinition =
-    match parserState.currentDefinition with
-    | Some (CurrentOperation operation) ->
-        Some
-          (CurrentOperation
-             { operation with operationBody = mapBody operation.operationBody })
-    | Some (CurrentFragment fragment) ->
-        Some
-          (CurrentFragment
-             { fragment with fragmentBody = mapBody fragment.fragmentBody })
-    | None -> None
-  in
-
-  { parserState with currentDefinition }
-
-let finalizedCurrentBranch parserState =
-  match parserState.currentBranch with
-  | None -> parserState
+let finishBranch state =
+  match state.currentBranch with
+  | None -> state
   | Some branch ->
-      let parserState =
-        withMappedCurrentBody parserState (fun body ->
-            {
-              body with
-              selectionBranches = body.selectionBranches @ [ branch ];
-            })
-      in
+      let body = { state.body with branches = branch :: state.body.branches } in
 
-      { parserState with currentBranch = None }
+      { state with body; currentBranch = None }
 
-let finalizedAllPending parserState =
-  let parserState = finalizedCurrentBranch parserState in
-  let operations = parserState.finalizedOperationDefinitions in
-  let fragments = parserState.finalizedFragmentDefinitions in
-  let finalizedOperationDefinitions, finalizedFragmentDefinitions =
-    match parserState.currentDefinition with
-    | None -> (operations, fragments)
-    | Some (CurrentOperation operation) -> (operation :: operations, fragments)
-    | Some (CurrentFragment fragment) ->
-        (operations, fragments @ [ StructuredFragment fragment ])
+let finishDefinition state =
+  let { document; header; body; _ } = finishBranch state in
+  let body = { body with branches = List.rev body.branches } in
+  let document =
+    match header with
+    | None -> document
+    | Some (Operation operation) ->
+        { document with operations = (operation, body) :: document.operations }
+    | Some (Fragment (name, typeCondition)) ->
+        let fragment = StructuredFragment (name, typeCondition, body) in
+
+        { document with fragments = fragment :: document.fragments }
   in
 
-  {
-    parserState with
-    finalizedOperationDefinitions;
-    finalizedFragmentDefinitions;
-    currentDefinition = None;
-    currentDefaultSelectionPathPrefix = [];
-  }
+  { initialState with document }
 
-let withCurrentOperationOrRaise parserState ~missingMessage mapOperation =
-  match parserState.currentDefinition with
-  | Some (CurrentOperation operation) ->
-      {
-        parserState with
-        currentDefinition = Some (CurrentOperation (mapOperation operation));
-      }
-  | Some (CurrentFragment _) | None -> raiseUsageError missingMessage
-
-let withCurrentBodyOrRaise parserState ~missingMessage mapBody =
-  if parserState.currentDefinition = None then raiseUsageError missingMessage
-  else withMappedCurrentBody parserState mapBody
-
-let withUpdatedCurrentSelectionBranch parserState branch =
-  if parserState.currentDefinition = None then
-    raiseUsageError "Selections require a current operation or fragment."
-  else { parserState with currentBranch = Some branch }
-
-let withAddedRootSelectionPaths parserState selectionPaths =
-  withCurrentBodyOrRaise parserState
-    ~missingMessage:"Selections require a current operation or fragment."
-    (fun body ->
-      {
-        body with
-        rootSelectionPaths = body.rootSelectionPaths @ selectionPaths;
-      })
-
-let withAddedDefinitionDirective parserState directiveText =
-  withCurrentBodyOrRaise parserState
-    ~missingMessage:"Directives require a current operation or fragment."
-    (fun body ->
-      { body with directiveTexts = body.directiveTexts @ [ directiveText ] })
-
-let startedOperationDefinition parserState operationType operationName =
-  let parserState = finalizedAllPending parserState in
-
-  {
-    parserState with
-    currentDefinition =
-      Some
-        (CurrentOperation
-           {
-             operationType;
-             operationName;
-             variableDefinitions = [];
-             variableAssignments = [];
-             operationBody = emptyDefinitionBody;
-           });
-  }
-
-let startedShorthandQueryOperation parserState firstFieldToken =
-  let branch =
+let startOperation state operationType operationName =
+  let operation =
     {
-      parentPath = nonemptyFieldPathOfText firstFieldToken;
-      leafSelectionPaths = [];
+      operationType;
+      operationName;
+      variableDefinitions = [];
+      variableAssignments = [];
     }
   in
 
-  {
-    (startedOperationDefinition parserState Query None) with
-    currentBranch = Some branch;
-    currentDefaultSelectionPathPrefix = branch.parentPath;
-  }
+  { (finishDefinition state) with header = Some (Operation operation) }
 
-let initialParserState =
-  {
-    finalizedOperationDefinitions = [];
-    currentDefinition = None;
-    currentDefaultSelectionPathPrefix = [];
-    currentBranch = None;
-    requestedOperationName = None;
-    finalizedFragmentDefinitions = [];
-  }
+let updateOperation state optionName update =
+  match state.header with
+  | Some (Operation operation) ->
+      { state with header = Some (Operation (update operation)) }
+  | Some (Fragment _) | None ->
+      raiseUsageError ("--" ^ optionName ^ " requires a current operation.")
 
-let currentInvocationOfState parserState =
-  let parserState = finalizedAllPending parserState in
+let rec extendsPath parent child =
+  match (parent, child) with
+  | [], _ :: _ -> true
+  | first :: rest, next :: tail when first = next -> extendsPath rest tail
+  | _ -> false
 
-  {
-    operationDefinitions = List.rev parserState.finalizedOperationDefinitions;
-    selectedOperationName = parserState.requestedOperationName;
-    fragmentDefinitions = parserState.finalizedFragmentDefinitions;
-  }
+let branchOfPath parentPath = { parentPath; leafSelectionPaths = [] }
 
-let bodyHasSelections body =
-  body.rootSelectionPaths <> [] || body.selectionBranches <> []
+let requireDefinition state =
+  if state.header = None then
+    raiseUsageError "Selections require a current operation or fragment."
 
-let branchHasCompleteInlineFragment branch =
+let startBranch state path =
+  let state =
+    match state.currentBranch with
+    | Some { parentPath; leafSelectionPaths = [] }
+      when extendsPath parentPath path ->
+        state
+    | _ -> finishBranch state
+  in
+
+  requireDefinition state;
+
+  { state with currentBranch = Some (branchOfPath path) }
+
+let addSelections state text =
+  let paths = selectionPathsOfExpression text in
+
+  requireDefinition state;
+
+  match state.currentBranch with
+  | None ->
+      let branches =
+        List.rev_append (List.map branchOfPath paths) state.body.branches
+      in
+
+      { state with body = { state.body with branches } }
+  | Some branch ->
+      ignore
+        (ensureSelectionPathCanAcceptChildren
+           ~message:"Fragment spreads cannot define a selection set."
+           branch.parentPath);
+
+      let leafSelectionPaths = branch.leafSelectionPaths @ paths in
+
+      { state with currentBranch = Some { branch with leafSelectionPaths } }
+
+let requireBranch state message =
+  match state.currentBranch with
+  | Some branch -> branch
+  | None -> raiseUsageError message
+
+let updateLastSelection state branch update =
   match List.rev branch.parentPath with
-  | GraphQlDocument.InlineFragment _ :: _ -> branch.leafSelectionPaths <> []
-  | (GraphQlDocument.Field _ | GraphQlDocument.FragmentSpread _) :: _ -> true
-  | [] -> false
+  | [] -> invalid_arg "Empty selection branch"
+  | last :: rest ->
+      let parentPath = List.rev (update last :: rest) in
+
+      { state with currentBranch = Some { branch with parentPath } }
+
+let addDirective state text =
+  let text = String.trim text in
+
+  if text = "" then invalid_arg "Directive text cannot be empty";
+
+  let directive = if text.[0] = '@' then text else "@" ^ text in
+
+  match state.currentBranch with
+  | None ->
+      if state.header = None then
+        raiseUsageError "Directives require a current operation or fragment.";
+
+      let directiveTexts = state.body.directiveTexts @ [ directive ] in
+
+      { state with body = { state.body with directiveTexts } }
+  | Some branch ->
+      updateLastSelection state branch (fun last ->
+          { last with directives = last.directives @ [ directive ] })
+
+let handleOption state name value =
+  match name with
+  | "operation" ->
+      let operationType, operationName = operationHeaderOfText value in
+
+      startOperation state operationType operationName
+  | "operation-name" ->
+      updateOperation state name (fun operation ->
+          { operation with operationName = Some value })
+  | "variable-definition" ->
+      updateOperation state name (fun operation ->
+          {
+            operation with
+            variableDefinitions = operation.variableDefinitions @ [ value ];
+          })
+  | "variable" ->
+      updateOperation state name (fun operation ->
+          {
+            operation with
+            variableAssignments =
+              operation.variableAssignments @ [ variableAssignmentOfText value ];
+          })
+  | "execute-operation-name" ->
+      {
+        state with
+        document = { state.document with selectedOperationName = Some value };
+      }
+  | "fragment" ->
+      let fragmentName, typeCondition =
+        fragmentNameAndTypeConditionOfText value
+      in
+
+      {
+        (finishDefinition state) with
+        header = Some (Fragment (fragmentName, typeCondition));
+      }
+  | "fragment-definition" ->
+      let text = String.trim value in
+
+      if text = "" then invalid_arg "Fragment definition text cannot be empty.";
+
+      let state = finishDefinition state in
+      let fragments = FragmentText text :: state.document.fragments in
+
+      { state with document = { state.document with fragments } }
+  | "field" -> startBranch state (resolvedFieldPath state value)
+  | "inline-fragment" ->
+      startBranch state
+        (resolvedFragmentPath
+           ~requiredMessage:
+             "Relative --inline-fragment paths require an existing selection \
+              branch."
+           ~emptyMessage:"Inline fragments require a type condition."
+           (fun name -> selection (InlineFragment name))
+           state value)
+  | "fragment-spread" | "spread" ->
+      startBranch state
+        (resolvedFragmentPath
+           ~requiredMessage:
+             "Relative --fragment-spread paths require an existing selection \
+              branch."
+           ~emptyMessage:"Fragment spreads require a fragment name."
+           (fun name -> selection (FragmentSpread name))
+           state value)
+  | "selection-set" | "fields" -> addSelections state value
+  | "directive" -> addDirective state value
+  | "alias" ->
+      let branch =
+        requireBranch state "--alias requires an existing selection branch."
+      in
+
+      updateLastSelection state branch (fun last ->
+          match last.kind with
+          | Field field ->
+              let alias = Some (GraphQlName.lowerCamelCaseOfCliToken value) in
+
+              { last with kind = Field { field with alias } }
+          | InlineFragment _ | FragmentSpread _ ->
+              raiseUsageError
+                "--alias requires the current selection branch to end in a \
+                 field.")
+  | _ ->
+      let argument = (name, CliArgument.valueOfRawValue value) in
+      let branch =
+        requireBranch state
+          ("Field argument " ^ name ^ " requires an existing selection branch.")
+      in
+
+      updateLastSelection state branch (fun last ->
+          match last.kind with
+          | Field field ->
+              let arguments = field.arguments @ [ argument ] in
+
+              { last with kind = Field { field with arguments } }
+          | InlineFragment _ | FragmentSpread _ ->
+              raiseUsageError
+                "Field arguments require the current selection branch to end \
+                 in a field.")
+
+let handlePositionalToken state token =
+  match (state.currentBranch, state.header) with
+  | Some branch, _
+    when state.defaultPath = [] && branch.leafSelectionPaths <> [] ->
+      let state = finishBranch state in
+
+      startBranch state (resolvedFieldPath state token)
+  | Some branch, _ ->
+      let parent = ensureSelectionPathCanAcceptChildren branch.parentPath in
+      let parentPath = parent @ nonemptyFieldPathOfText token in
+
+      { state with currentBranch = Some { branch with parentPath } }
+  | None, Some (Operation _) ->
+      startBranch state (resolvedFieldPath state token)
+  | None, (None | Some (Fragment _)) -> (
+      match operationTypeOfToken token with
+      | Some operationType -> startOperation state operationType None
+      | None ->
+          let defaultPath = nonemptyFieldPathOfText token in
+          let state = startOperation state Query None in
+
+          {
+            state with
+            defaultPath;
+            currentBranch = Some (branchOfPath defaultPath);
+          })
 
 let rec hasDuplicateName = function
   | [] -> false
   | name :: remainingNames ->
       List.mem name remainingNames || hasDuplicateName remainingNames
 
-let validatedInvocation invocation =
-  let operations = invocation.operationDefinitions in
-  let operationNames =
-    List.filter_map (fun operation -> operation.operationName) operations
+let validate document =
+  let operations = document.operations in
+  let names =
+    List.filter_map (fun (operation, _) -> operation.operationName) operations
   in
-  let operationBodies =
-    List.map (fun operation -> operation.operationBody) operations
-  in
+  let operationBodies = List.map snd operations in
   let fragmentBodies =
     List.filter_map
       (function
-        | StructuredFragment fragment -> Some fragment.fragmentBody
-        | FragmentText _ -> None)
-      invocation.fragmentDefinitions
+        | StructuredFragment (_, _, body) -> Some body | FragmentText _ -> None)
+      document.fragments
   in
-  let isMultipleOperationDocument = List.length operations > 1 in
-  let usageError message = Error (withUsageText message) in
+  let multiple = List.length operations > 1 in
+  let isEmpty body = body.branches = [] in
+  let incomplete branch =
+    match List.rev branch.parentPath with
+    | { kind = InlineFragment _; _ } :: _ -> branch.leafSelectionPaths = []
+    | { kind = Field _ | FragmentSpread _; _ } :: _ | [] -> false
+  in
 
-  if operations = [] then usageError "Missing operation selection."
-  else if not (List.for_all bodyHasSelections operationBodies) then
-    usageError "Each operation requires a selection set."
-  else if not (List.for_all bodyHasSelections fragmentBodies) then
-    usageError "Each structured fragment requires a selection set."
+  if operations = [] then raiseUsageError "Missing operation selection."
+  else if List.exists isEmpty operationBodies then
+    raiseUsageError "Each operation requires a selection set."
+  else if List.exists isEmpty fragmentBodies then
+    raiseUsageError "Each structured fragment requires a selection set."
   else if
-    not
-      (List.for_all
-         (fun body ->
-           List.for_all branchHasCompleteInlineFragment body.selectionBranches)
-         (operationBodies @ fragmentBodies))
-  then Error "Inline fragments require a selection set."
-  else if hasDuplicateName operationNames then
-    usageError "Operation names must be unique."
-  else if
-    isMultipleOperationDocument
-    && List.length operationNames < List.length operations
-  then
-    usageError
+    List.exists
+      (fun body -> List.exists incomplete body.branches)
+      (operationBodies @ fragmentBodies)
+  then invalid_arg "Inline fragments require a selection set."
+  else if hasDuplicateName names then
+    raiseUsageError "Operation names must be unique."
+  else if multiple && List.length names < List.length operations then
+    raiseUsageError
       "Multiple-operation documents require every operation to be named."
   else
-    match invocation.selectedOperationName with
-    | Some name when not (List.mem name operationNames) ->
-        usageError
-          (Printf.sprintf
-             "Selected operation %s does not exist in the document." name)
-    | None when isMultipleOperationDocument ->
-        usageError
+    match document.selectedOperationName with
+    | Some name when not (List.mem name names) ->
+        raiseUsageError
+          ("Selected operation " ^ name ^ " does not exist in the document.")
+    | None when multiple ->
+        raiseUsageError
           "Multiple-operation documents require --execute-operation-name."
-    | Some _ | None -> Ok invocation
+    | Some _ | None -> Ok (`Invocation document)
 
-let selectedVariables invocation =
-  let isSelected operation =
-    invocation.selectedOperationName = None
-    || operation.operationName = invocation.selectedOperationName
-  in
-
-  match List.find_opt isSelected invocation.operationDefinitions with
-  | None | Some { variableAssignments = []; _ } -> None
-  | Some { variableAssignments; _ } ->
-      Some
-        (`Assoc
-           (variableAssignments
-           |> List.map (fun (name, value) ->
-               (name, CliArgument.jsonLiteralOfValue value))))
-
-let replaceCurrentBranchWithPath parserState resolvedPath =
-  let rec extendsPath parent child =
-    match (parent, child) with
-    | [], _ :: _ -> true
-    | parentSelection :: parentTail, childSelection :: childTail
-      when parentSelection = childSelection ->
-        extendsPath parentTail childTail
-    | _ -> false
-  in
-  let parserState =
-    match parserState.currentBranch with
-    | Some branch
-      when branch.leafSelectionPaths = []
-           && extendsPath branch.parentPath resolvedPath ->
-        { parserState with currentBranch = None }
-    | _ -> finalizedCurrentBranch parserState
-  in
-
-  withUpdatedCurrentSelectionBranch parserState
-    { parentPath = resolvedPath; leafSelectionPaths = [] }
-
-let updateBranchOrFallback parserState ~onBranch ~onNoBranch =
-  match parserState.currentBranch with
-  | Some branch ->
-      withUpdatedCurrentSelectionBranch parserState (onBranch branch)
-  | None -> onNoBranch parserState
-
-let handleOperation parserState operationHeaderText =
-  let operationType, operationName =
-    operationHeaderOfText operationHeaderText
-  in
-
-  startedOperationDefinition parserState operationType operationName
-
-let handleSelectionPath resolvePath parserState pathText =
-  replaceCurrentBranchWithPath parserState (resolvePath parserState pathText)
-
-let handleSelectionSet parserState expressionText =
-  let selectionPaths = selectionPathsOfExpression expressionText in
-
-  updateBranchOrFallback parserState
-    ~onBranch:(fun branch ->
-      withAddedBranchSelectionPaths branch selectionPaths)
-    ~onNoBranch:(fun state -> withAddedRootSelectionPaths state selectionPaths)
-
-let handleOperationName parserState operationName =
-  withCurrentOperationOrRaise parserState
-    ~missingMessage:"--operation-name requires a current operation."
-    (fun operationDefinition ->
-      { operationDefinition with operationName = Some operationName })
-
-let handleSelectedOperationName parserState selectedOperationName =
-  { parserState with requestedOperationName = Some selectedOperationName }
-
-let handleVariableDefinition parserState variableDefinition =
-  withCurrentOperationOrRaise parserState
-    ~missingMessage:"--variable-definition requires a current operation."
-    (fun operationDefinition ->
-      {
-        operationDefinition with
-        variableDefinitions =
-          operationDefinition.variableDefinitions @ [ variableDefinition ];
-      })
-
-let handleVariable parserState variableAssignmentText =
-  withCurrentOperationOrRaise parserState
-    ~missingMessage:"--variable requires a current operation."
-    (fun operationDefinition ->
-      {
-        operationDefinition with
-        variableAssignments =
-          operationDefinition.variableAssignments
-          @ [ variableAssignmentOfText variableAssignmentText ];
-      })
-
-let handleDirective parserState directiveText =
-  let directiveText = GraphQlDocument.normalizedDirectiveText directiveText in
-
-  updateBranchOrFallback parserState
-    ~onBranch:(fun branch -> withAddedBranchDirective branch directiveText)
-    ~onNoBranch:(fun state -> withAddedDefinitionDirective state directiveText)
-
-let handleAlias parserState fieldAlias =
-  updateBranchOrFallback parserState
-    ~onBranch:(fun branch -> withUpdatedBranchFieldAlias branch fieldAlias)
-    ~onNoBranch:(fun _ ->
-      raiseUsageError "--alias requires an existing selection branch.")
-
-let handleFragment parserState fragmentText =
-  let fragmentName, fragmentTypeCondition =
-    fragmentNameAndTypeConditionOfText fragmentText
-  in
-
-  {
-    (finalizedAllPending parserState) with
-    currentDefinition =
-      Some
-        (CurrentFragment
-           {
-             fragmentName;
-             fragmentTypeCondition;
-             fragmentBody = emptyDefinitionBody;
-           });
-  }
-
-let handleFragmentDefinition parserState fragmentDefinitionText =
-  let fragmentDefinitionText = String.trim fragmentDefinitionText in
-
-  if fragmentDefinitionText = "" then
-    invalid_arg "Fragment definition text cannot be empty.";
-
-  let finalizedParserState = finalizedAllPending parserState in
-
-  {
-    finalizedParserState with
-    finalizedFragmentDefinitions =
-      finalizedParserState.finalizedFragmentDefinitions
-      @ [ FragmentText fragmentDefinitionText ];
-  }
-
-let handleFieldArgument parserState (name, rawValue) =
-  let fieldArgumentPair = (name, CliArgument.valueOfRawValue rawValue) in
-
-  updateBranchOrFallback parserState
-    ~onBranch:(fun branch ->
-      withAddedBranchFieldArgumentPair branch fieldArgumentPair)
-    ~onNoBranch:(fun _ ->
-      raiseUsageError
-        (Printf.sprintf
-           "Field argument %s requires an existing selection branch." name))
-
-let optionHandlers =
-  [
-    ("operation", handleOperation);
-    ("field", handleSelectionPath resolvedFieldPath);
-    ("inline-fragment", handleSelectionPath resolvedInlineFragmentPath);
-    ("fragment-spread", handleSelectionPath resolvedFragmentSpreadPath);
-    ("spread", handleSelectionPath resolvedFragmentSpreadPath);
-    ("selection-set", handleSelectionSet);
-    ("fields", handleSelectionSet);
-    ("operation-name", handleOperationName);
-    ("execute-operation-name", handleSelectedOperationName);
-    ("variable-definition", handleVariableDefinition);
-    ("variable", handleVariable);
-    ("directive", handleDirective);
-    ("alias", handleAlias);
-    ("fragment", handleFragment);
-    ("fragment-definition", handleFragmentDefinition);
-  ]
-
-let handlePositionalToken parserState token =
-  match parserState.currentBranch with
-  | Some branch
-    when parserState.currentDefaultSelectionPathPrefix = []
-         && branch.leafSelectionPaths <> [] ->
-      let finalizedParserState = finalizedCurrentBranch parserState in
-
-      replaceCurrentBranchWithPath finalizedParserState
-        (resolvedFieldPath finalizedParserState token)
-  | Some branch ->
-      withUpdatedCurrentSelectionBranch parserState
-        (withExtendedParentPath branch token)
-  | None -> (
-      match parserState.currentDefinition with
-      | None | Some (CurrentFragment _) -> (
-          match operationTypeOfToken token with
-          | Some operationType ->
-              startedOperationDefinition parserState operationType None
-          | None -> startedShorthandQueryOperation parserState token)
-      | Some (CurrentOperation _) ->
-          replaceCurrentBranchWithPath parserState
-            (resolvedFieldPath parserState token))
-
-let rec parseRemainingArguments parserState = function
+let rec parse state = function
   | [] ->
-      Result.map
-        (fun invocation -> `Invocation invocation)
-        (validatedInvocation (currentInvocationOfState parserState))
+      let document = (finishDefinition state).document in
+
+      validate
+        {
+          document with
+          operations = List.rev document.operations;
+          fragments = List.rev document.fragments;
+        }
   | "--help" :: _ -> Ok `Help
-  | token :: remainingTokens when isLongOption token ->
-      let (optionName, optionValue), remainingTokens =
-        optionPairOfToken token remainingTokens
-      in
-      let updatedParserState =
-        match List.assoc_opt optionName optionHandlers with
-        | Some handler -> handler parserState optionValue
-        | None -> handleFieldArgument parserState (optionName, optionValue)
-      in
+  | token :: remaining when isLongOption token ->
+      let (name, value), remaining = optionPairOfToken token remaining in
 
-      parseRemainingArguments updatedParserState remainingTokens
-  | token :: remainingTokens ->
-      parseRemainingArguments
-        (handlePositionalToken parserState token)
-        remainingTokens
+      parse (handleOption state name value) remaining
+  | token :: remaining -> parse (handlePositionalToken state token) remaining
 
-let ofArguments arguments =
-  match arguments with
+let ofArguments = function
   | [] -> Error usageText
   | "help" :: _ -> Ok `Help
-  | _ -> (
-      try parseRemainingArguments initialParserState arguments with
+  | arguments -> (
+      try parse initialState arguments with
       | Invalid_argument message -> Error message
       | Yojson.Json_error message -> Error ("Invalid JSON: " ^ message))

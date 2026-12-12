@@ -30,6 +30,37 @@ let assertContainsSubstring label substring text =
 
 let invocationCases =
   [
+    ( "page --per-page 50 airing-schedules --airingAt_greater 1 \
+       --airingAt_lesser 2 --fields episode,media.title.romaji",
+      Query
+        {|query {
+  Page(perPage: 50) {
+    airingSchedules(airingAt_greater: 1, airingAt_lesser: 2) {
+      episode
+      media {
+        title {
+          romaji
+        }
+      }
+    }
+  }
+}|}
+    );
+    ( "media --id 1 --field ./title --fields romaji",
+      Query
+        "query {\n  Media(id: 1) {\n    title {\n      romaji\n    }\n  }\n}" );
+    ( "media --id 1 --type enum:ANIME --search string:001 --tags '[1,true]' \
+       --score 1.5 --fields id",
+      Query
+        {|query {
+  Media(id: 1, type: ANIME, search: "001", tags: [1, true], score: 1.5) {
+    id
+  }
+}|}
+    );
+    ( "query --variable count=2 --variable format=enum:TV --variable \
+       'filter=json:{\"active\":true}' --fields viewer.id",
+      Variables {|{"count":2,"format":"TV","filter":{"active":true}}|} );
     ( "user --name fuwn --selection-set id,name",
       Query "query {\n  User(name: \"fuwn\") {\n    id\n    name\n  }\n}" );
     ( "user --name fuwn --fields id",
@@ -343,10 +374,10 @@ let testInvocations () =
       match (expectation, outcome) with
       | Query expectedQuery, Ok invocation ->
           assertEqual commandLine expectedQuery
-            (GraphQlDocument.render (LoweringEngine.lower invocation))
+            (GraphQlDocument.render invocation)
       | Variables expectedVariablesJson, Ok invocation ->
           assertEqual commandLine expectedVariablesJson
-            (CommandLineInvocation.selectedVariables invocation
+            (GraphQlDocument.selectedVariables invocation
             |> Option.fold ~none:"" ~some:(fun variables ->
                 Yojson.Safe.to_string variables))
       | Failure expectedMessage, Error message ->
