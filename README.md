@@ -1,152 +1,84 @@
 # 🍡 `anilist`
 
-> Command-line client for the AniList GraphQL API
+`anilist` queries AniList's GraphQL API and prints the JSON response to stdout.
 
-`anilist` is an OCaml command-line client for the AniList GraphQL API. It lowers concise CLI arguments into GraphQL operations and prints JSON responses.
-
-<p align="center">
-  <img src="assets/screenshot.png" alt="Screenshot">
-</p>
-
-## Features
-
-- Ergonomic lowering for common AniList queries
-- Tree-shaped selection support with `--field` and `--selection-set`
-- Variables, fragments, inline fragments, and multi-operation documents
-- Schema introspection via `schema`, `schema --type`, and `schema --directive`
-- Custom HTTP headers with repeated `--header`
-- Docker runner for use without a local OCaml toolchain
-
-## Build
-
-Use OCaml 5.0 or later, Dune 3.22 or later, and the dependencies declared in
-`anilist.opam`. Install dependencies into your opam switch:
-
-```bash
-opam install . --deps-only --with-test
+```sh
+anilist media --id 1 --fields title.romaji,episodes
 ```
 
-The declared `lwt_ssl` dependency provides an OpenSSL HTTPS backend. Development
-validation also requires Python 3 for the local HTTP integration tests.
-
-```bash
-dune build
+```json
+{"data":{"Media":{"title":{"romaji":"Cowboy Bebop"},"episodes":26}}}
 ```
+
+## Queries
+
+Separate fields with commas. Use dots for nested fields like `title.romaji`.
+Put each argument after its field. In the first query, `--per-page` applies
+to `page` and `--search` applies to `media`.
+
+```sh
+anilist page --per-page 5 media --search bebop --type enum:ANIME \
+  --fields id,title.romaji
+anilist user --name fuwn --fields statistics.anime.count
+anilist schema --type Media
+```
+
+After selecting the page number, use `--field media` to search for titles
+on the same page.
+
+```sh
+anilist page --per-page 5 --fields page-info.current-page \
+  --field media --search bebop --fields title.romaji
+```
+
+`anilist` recognises numbers, booleans, `null`, JSON arrays, and objects.
+Use `string:001` to keep leading zeros, `enum:ANIME` for an enum, or `json:`
+to force JSON parsing.
+
+Use `var:id` to refer to a variable and `...core` to include a fragment.
+
+```sh
+anilist query --variable-definition '$id: Int!' --variable id=1 \
+  media --id var:id --fields ...core \
+  --fragment core:Media --fields id,title.romaji
+```
+
+`--selection-set` is an alias for `--fields`. If the value contains `(`,
+`anilist` sends the whole value as GraphQL. Put dotted paths in a separate
+`--fields` option. Use argument flags for values containing `/`.
+Run `anilist --help` for more options.
+
+## Scripts
+
+- `anilist` exits 0 for HTTP 2xx responses. Check the JSON for GraphQL `errors`
+  before using `data`. For other HTTP statuses or transport failures,
+  `anilist` writes to stderr and exits 1.
+- Repeat `--header 'Name: Value'` to send extra headers.
+- `ANILIST_GRAPHQL_ENDPOINT` defaults to `https://graphql.anilist.co`.
+- `ANILIST_REQUEST_TIMEOUT_SECONDS` defaults to 30, including the response body.
+  Set it to a positive, finite number of seconds.
 
 ## Install
 
-Install the executable into your local opam prefix:
+Use an opam switch with OCaml 5.0 or later and Dune 3.22 or later.
+The build requires OpenSSL. The tests require Python 3.
 
-```bash
+```sh
+opam install . --deps-only --with-test
+dune build
+dune runtest
 dune install --release
 ```
 
-Then run:
+The Docker build also runs the tests.
 
-```bash
-anilist media --id 1 --selection-set id,title.romaji,format,status
-```
-
-## Docker
-
-Build the image:
-
-```bash
+```sh
 docker build -t fuwn/anilist .
+docker run --rm fuwn/anilist media --id 1 --fields title.romaji
 ```
 
-Run a query:
+[`scripts/build-docker-image.sh`](scripts/build-docker-image.sh) builds locally.
+Only `--push` publishes `latest` and a UTC date tag. The defaults are
+`IMAGE_NAME=fuwn/anilist` and `PLATFORMS=linux/amd64,linux/arm64`.
 
-```bash
-docker run --rm fuwn/anilist media --id 1 --selection-set id,title.romaji,format,status
-```
-
-The build runs the OCaml and local HTTP integration tests. The build script
-creates a local image by default:
-
-```bash
-scripts/build-docker-image.sh
-```
-
-Publication is explicit: `scripts/build-docker-image.sh --push` publishes
-`latest` and a UTC date tag to `IMAGE_NAME` (default `fuwn/anilist`). It builds
-`PLATFORMS` (default `linux/amd64,linux/arm64`).
-
-## Development
-
-Run `dune build`, `dune runtest`, and `git diff --check` before committing.
-
-## Shell Script Savings
-
-In a shell script, the usual GraphQL flow means carrying an endpoint, a JSON payload, and a quoted query string:
-
-```bash
-endpoint='https://graphql.anilist.co'
-
-curl \
-  --silent \
-  --header 'Content-Type: application/json' \
-  --data '{"query":"query { Media(id: 1) { id title { romaji } format status } }"}' \
-  "$endpoint"
-```
-
-With `anilist`, the same request becomes the command itself:
-
-```bash
-anilist media --id 1 --selection-set id,title.romaji,format,status
-```
-
-That removes the JSON wrapper, the embedded GraphQL string, and most of the shell quoting friction while keeping the JSON response unchanged.
-
-## Usage
-
-Get an anime:
-
-```bash
-anilist media --id 1 --selection-set id,title.romaji,format,status
-```
-
-Inspect the schema:
-
-```bash
-anilist schema
-anilist schema --type Media
-anilist schema --directive include
-```
-
-Send an authorization header:
-
-```bash
-anilist --header 'Authorization: Bearer <token>' media --id 1 --selection-set id,title.romaji
-```
-
-Use variables explicitly:
-
-```bash
-anilist query \
-  --variable-definition '$media_id: Int!' \
-  --variable 'media_id=1' \
-  --field media \
-  --id var:media_id \
-  --selection-set id,title.romaji,format,status
-```
-
-The endpoint defaults to `https://graphql.anilist.co`. Override it with `ANILIST_GRAPHQL_ENDPOINT`:
-
-```bash
-ANILIST_GRAPHQL_ENDPOINT='https://graphql.anilist.co' anilist media --id 1 --selection-set id,title.romaji
-```
-
-## Request Results
-
-HTTP 2xx responses print to stdout and exit 0; other HTTP statuses print to stderr
-and exit 1. GraphQL `errors` inside an HTTP 2xx response remain in the JSON output
-and do not change the exit status. Scripts should inspect the response when they
-need GraphQL-level success detection.
-
-Requests have a 30-second deadline, including the response body. Override it with
-`ANILIST_REQUEST_TIMEOUT_SECONDS`, using a positive finite number of seconds.
-
-## License
-
-Licensed under the GNU Affero General Public License v3.0 only. See [LICENSE](./LICENSE).
+Licensed under [AGPL-3.0-only](LICENSE).
