@@ -28,8 +28,74 @@ let assertContainsSubstring label substring text =
     failwith
       (Printf.sprintf "%s\n\nExpected substring %S in:\n%s" label substring text)
 
-let invocationCases =
+let invocationCases : (string * expectation) list =
   [
+    ( "media --id 1 --fields id title --fields romaji",
+      Query
+        {|query {
+  Media(id: 1) {
+    id
+  }
+  Media(id: 1) {
+    title {
+      romaji
+    }
+  }
+}|}
+    );
+    ( "page --fields 'media(search: \"a/b\") { id }'",
+      Failure "Selection paths cannot contain /" );
+    ( "media --fields id --field /media --alias other --id 1 --fields id \
+       --field title --fields romaji",
+      Query
+        {|query {
+  Media {
+    id
+  }
+  other: Media(id: 1) {
+    id
+  }
+  Media {
+    title {
+      romaji
+    }
+  }
+}|}
+    );
+    ( {|page --fields 'media(search: "A-B, Vol. 1: 2.5") { id }'|},
+      Query
+        {|query {
+  Page {
+    media(search: "A-B, Vol. 1: 2.5") { id }
+  }
+}|}
+    );
+    ( "user --name fuwn --field statistics --fields anime.count",
+      Query
+        {|query {
+  User(name: "fuwn") {
+    statistics {
+      anime {
+        count
+      }
+    }
+  }
+}|}
+    );
+    ( "media --id 1 --alias show --directive 'skip(if: false)' --fields id \
+       --field title --fields romaji",
+      Query
+        {|query {
+  show: Media(id: 1) @skip(if: false) {
+    id
+  }
+  show: Media(id: 1) @skip(if: false) {
+    title {
+      romaji
+    }
+  }
+}|}
+    );
     ( "page --per-page 50 airing-schedules --airingAt_greater 1 \
        --airingAt_lesser 2 --fields episode,media.title.romaji",
       Query
@@ -332,7 +398,7 @@ let invocationCases =
         \  }\n\
          }\n\n\
          fragment a on Query {\n\
-        \  viewer {\n\
+        \  Viewer {\n\
         \    id\n\
         \  }\n\
          }" );

@@ -205,29 +205,33 @@ let selectionPathOfText pathText =
   | None, None -> fieldPathOfText pathText
 
 let selectionPathsOfExpression selectionExpression =
-  let paths =
-    selectionExpression |> String.split_on_char ',' |> List.map String.trim
-    |> List.filter (fun path -> path <> "")
-  in
+  if String.contains selectionExpression '/' then
+    invalid_arg
+      "Selection paths cannot contain /; scope a path with --field instead.";
 
-  if paths = [] then invalid_arg "Selection set cannot be empty.";
+  if String.contains selectionExpression '(' then
+    [ [ selection (SelectionText (String.trim selectionExpression)) ] ]
+  else
+    let paths =
+      selectionExpression |> String.split_on_char ',' |> List.map String.trim
+      |> List.filter (fun path -> path <> "")
+    in
 
-  paths
-  |> List.map (fun path ->
-      if String.contains path '/' then
-        invalid_arg
-          "Selection paths cannot contain /; scope a path with --field instead.";
+    if paths = [] then invalid_arg "Selection set cannot be empty.";
 
-      let selectionPath = selectionPathOfText path in
+    paths
+    |> List.map (fun path ->
+        let selectionPath = selectionPathOfText path in
 
-      if selectionPath = [] then invalid_arg "Selection path cannot be empty.";
+        if selectionPath = [] then invalid_arg "Selection path cannot be empty.";
 
-      selectionPath)
+        selectionPath)
 
 let ensureSelectionPathCanAcceptChildren
     ?(message = "Fragment spreads cannot contain child selections.") path =
   match List.rev path with
-  | { kind = FragmentSpread _; _ } :: _ -> raiseUsageError message
+  | { kind = FragmentSpread _ | SelectionText _; _ } :: _ ->
+      raiseUsageError message
   | { kind = Field _ | InlineFragment _; _ } :: _ | [] -> path
 
 let classifiedBranchPath pathText =
@@ -384,8 +388,17 @@ let updateLastSelection state branch update =
   | [] -> invalid_arg "Empty selection branch"
   | last :: rest ->
       let parentPath = List.rev (update last :: rest) in
+      let defaultPath =
+        if state.body.branches = [] && branch.parentPath = state.defaultPath
+        then parentPath
+        else state.defaultPath
+      in
 
-      { state with currentBranch = Some { branch with parentPath } }
+      {
+        state with
+        defaultPath;
+        currentBranch = Some { branch with parentPath };
+      }
 
 let addDirective state text =
   let text = String.trim text in
@@ -483,7 +496,7 @@ let handleOption state name value =
               let alias = Some (GraphQlName.lowerCamelCaseOfCliToken value) in
 
               { last with kind = Field { field with alias } }
-          | InlineFragment _ | FragmentSpread _ ->
+          | InlineFragment _ | FragmentSpread _ | SelectionText _ ->
               raiseUsageError
                 "--alias requires the current selection branch to end in a \
                  field.")
@@ -500,24 +513,21 @@ let handleOption state name value =
               let arguments = field.arguments @ [ argument ] in
 
               { last with kind = Field { field with arguments } }
-          | InlineFragment _ | FragmentSpread _ ->
+          | InlineFragment _ | FragmentSpread _ | SelectionText _ ->
               raiseUsageError
                 "Field arguments require the current selection branch to end \
                  in a field.")
 
 let handlePositionalToken state token =
   match (state.currentBranch, state.header) with
-  | Some branch, _
-    when state.defaultPath = [] && branch.leafSelectionPaths <> [] ->
-      let state = finishBranch state in
-
-      startBranch state (resolvedFieldPath state token)
-  | Some branch, _ ->
+  | Some ({ leafSelectionPaths = []; _ } as branch), _ ->
       let parent = ensureSelectionPathCanAcceptChildren branch.parentPath in
       let parentPath = parent @ nonemptyFieldPathOfText token in
 
       { state with currentBranch = Some { branch with parentPath } }
-  | None, Some (Operation _) ->
+  | Some _, _ | None, Some (Operation _) ->
+      let state = finishBranch state in
+
       startBranch state (resolvedFieldPath state token)
   | None, (None | Some (Fragment _)) -> (
       match operationTypeOfToken token with
@@ -554,7 +564,8 @@ let validate document =
   let incomplete branch =
     match List.rev branch.parentPath with
     | { kind = InlineFragment _; _ } :: _ -> branch.leafSelectionPaths = []
-    | { kind = Field _ | FragmentSpread _; _ } :: _ | [] -> false
+    | { kind = Field _ | FragmentSpread _ | SelectionText _; _ } :: _ | [] ->
+        false
   in
 
   if operations = [] then raiseUsageError "Missing operation selection."

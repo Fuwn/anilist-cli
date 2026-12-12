@@ -8,6 +8,7 @@ type selectionKind =
     }
   | FragmentSpread of string
   | InlineFragment of string
+  | SelectionText of string
 
 type selection = { kind : selectionKind; directives : string list }
 type selectionPath = selection list
@@ -72,6 +73,7 @@ let renderSelection ~atRoot selection =
         in
 
         prefix ^ fieldName ^ renderArguments arguments
+    | SelectionText text -> text
     | FragmentSpread name -> "..." ^ name
     | InlineFragment name ->
         "... on " ^ GraphQlName.upperCamelCaseOfCliToken name
@@ -87,7 +89,7 @@ let renderBranch ~atRoot { parentPath; leafSelectionPaths } =
         let atRoot =
           match selection.kind with
           | InlineFragment _ -> atRoot
-          | Field _ | FragmentSpread _ -> false
+          | Field _ | FragmentSpread _ | SelectionText _ -> false
         in
         let children = renderPath ~atRoot (indentation ^ "  ") in
 
@@ -133,12 +135,13 @@ let renderOperation (operation, body) =
 let renderFragment = function
   | FragmentText text -> text
   | StructuredFragment (name, typeCondition, body) ->
-      let header =
-        "fragment " ^ name ^ " on "
-        ^ GraphQlName.upperCamelCaseOfCliToken typeCondition
+      let typeName = GraphQlName.upperCamelCaseOfCliToken typeCondition in
+      let atRoot =
+        typeName = "Query" || typeName = "Mutation" || typeName = "Subscription"
       in
+      let header = "fragment " ^ name ^ " on " ^ typeName in
 
-      renderDefinition ~atRoot:false header body
+      renderDefinition ~atRoot header body
 
 let render document =
   List.map renderOperation document.operations
