@@ -52,13 +52,25 @@ let inferredJson text =
       | Some value -> `Int value
       | None -> `String text)
 
+let rec validateNumbers = function
+  | `Float value when not (Float.is_finite value) ->
+      invalid_arg "Numbers must be finite."
+  | `Assoc fields -> List.iter (fun (_, value) -> validateNumbers value) fields
+  | `List values -> List.iter validateNumbers values
+  | _ -> ()
+
+let json value =
+  validateNumbers value;
+
+  Json value
+
 let valueOfRawValue text =
   let prefixes =
     [
       ("string:", fun value -> Json (`String value));
       ("enum:", fun value -> Enum value);
       ("var:", fun value -> Variable value);
-      ("json:", fun value -> Json (Yojson.Safe.from_string value));
+      ("json:", fun value -> json (Yojson.Safe.from_string value));
     ]
   in
   let forced =
@@ -68,4 +80,4 @@ let valueOfRawValue text =
       prefixes
   in
 
-  match forced with Some value -> value | None -> Json (inferredJson text)
+  match forced with Some value -> value | None -> json (inferredJson text)

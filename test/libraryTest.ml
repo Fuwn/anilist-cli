@@ -43,6 +43,9 @@ let invocationCases : (string * expectation) list =
   }
 }|}
     );
+    ("media --id 1e999 --fields id", Failure "Numbers must be finite.");
+    ( "query --variable id=1e999 --fields viewer.id",
+      Failure "Numbers must be finite." );
     ( "page --fields 'media(search: \"a/b\") { id }'",
       Failure "Selection paths cannot contain /" );
     ( "media --fields id --field /media --alias other --id 1 --fields id \
